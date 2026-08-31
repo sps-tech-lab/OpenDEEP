@@ -23,12 +23,47 @@ constexpr double kSurfacePressureUnits = 101325.0;
 constexpr double kWaterDensity = 997.0;
 constexpr double kGravity = 9.80665;
 
+constexpr double kMaxDepth = 10.5;
 constexpr uint32_t kAdcMax = 0x00FFFFFF; // 24-bit ADC result
-constexpr double kWaterTemperatureC = 21.8;
 
-bool g_attached = false;
+//Dive profile keyframes (in seconds)
+constexpr double kSurfaceHold = 5.0;
+constexpr double kDescentEnd  = 25.0;
+constexpr double kBottomEnd   = 40.0;
+constexpr double kAscentEnd   = 58.0;
+constexpr double kCycle       = 62.0;
 
-// Invert the MS5837 compensation (datasheet REV A8) to figure out raw ADC codes
+bool   g_attached = false;
+double g_elapsed_s = 0.0;
+
+double profile_depth(double t) {
+    const double phase = std::fmod(t, kCycle);
+
+    if( phase < kSurfaceHold ) {
+        return 0.0;
+    }
+    if( phase < kDescentEnd ) {
+        return kMaxDepth * (phase - kSurfaceHold) / (kDescentEnd - kSurfaceHold);
+    }
+    if( phase < kBottomEnd ) {
+        // holding depth imitation
+        return kMaxDepth - 0.4 + 0.4 * std::sin((phase - kDescentEnd) * 0.8);
+    }
+    if( phase < kAscentEnd ) {
+        return kMaxDepth * (1.0 - (phase - kBottomEnd) / (kAscentEnd - kBottomEnd));
+    }
+    return 0.0;
+}
+
+// Surface-warm water cooling below 8m
+double profile_temperature(double depth_m) {
+    if( depth_m < 8.0 ) {
+        return 21.8 - 0.15 * depth_m;
+    }
+    return 20.6 - 0.55 * (depth_m - 8.0);
+}
+
+// Invert the MS5837 compensation (datasheet REV A8) to figure out the raw ADC codes
 void solve_adc(double temperature_c, double pressure_units, uint32_t& d1, uint32_t& d2) {
     const double target_temp = temperature_c * 100.0; // 0.01 'C, as in driver
 
@@ -75,7 +110,7 @@ void sim_sensor_init() {
     g_attached = true;
 
     // Start at the surface
-    publish(0.0, kWaterTemperatureC);
+    publish(0.0, profile_temperature(0.0));
 }
 
 void sim_sensor_advance(uint32_t elapsed_ms) {
@@ -83,10 +118,14 @@ void sim_sensor_advance(uint32_t elapsed_ms) {
         return;
     }
 
-    double depth_m = static_cast<double>(sim_input_depth_bias());
+    if( !sim_input_paused() ) {
+        g_elapsed_s += static_cast<double>(elapsed_ms) / 1000.0;
+    }
+
+    double depth_m = profile_depth(g_elapsed_s) + static_cast<double>(sim_input_depth_bias());
     if( depth_m < 0.0 ) {
         depth_m = 0.0;
     }
 
-    publish(depth_m, kWaterTemperatureC);
+    publish(depth_m, profile_temperature(depth_m));
 }
